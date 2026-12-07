@@ -71,3 +71,7 @@ Or from PowerShell: `.\Prepare-CarUsb.ps1 -AnalyzeOnly`. See `Get-Help .\Prepare
 - FAT32 can't hold files over 4 GB. Such files stay in the backup and are listed in the plan.
 - Windows won't format FAT32 partitions over 32 GB, so on bigger sticks the rest of the
   space stays unused. Old head units usually don't handle more than that anyway.
+- If Windows refuses to create the new partition (e.g. "Not enough available capacity"),
+  the script refreshes Windows' disk cache and retries. If that still fails, it uses
+  `diskpart` on the already wiped stick. Either way, the disk layout is written to the log
+  (`log.txt` in the work folder).

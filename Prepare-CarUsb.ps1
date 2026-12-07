@@ -1125,6 +1125,101 @@ function Get-Fat32Label([string]$Text) {
     $s
 }
 
+# Re-reads the disk after refreshing Windows' cached view of it. Right after a
+# wipe the cache can still show the old layout, i.e. no free space.
+function Get-FreshDisk([int]$Number) {
+    try { Update-Disk -Number $Number } catch { }
+    Get-Disk -Number $Number
+}
+
+# Prints the raw disk layout into the console/log when something goes wrong.
+function Write-DiskState([int]$Number) {
+    Write-Info 'Disk state (for troubleshooting):'
+    try {
+        $d = Get-FreshDisk $Number
+        Write-Info ('  size {0}, allocated {1}, largest free extent {2}, style {3}, read-only {4}, offline {5}' -f
+            $d.Size, $d.AllocatedSize, $d.LargestFreeExtent, $d.PartitionStyle, $d.IsReadOnly, $d.IsOffline)
+        foreach ($p in @(Get-Partition -DiskNumber $Number -ErrorAction SilentlyContinue)) {
+            Write-Info ('  partition {0}: offset {1}, size {2}, type {3}' -f $p.PartitionNumber, $p.Offset, $p.Size, $p.Type)
+        }
+    }
+    catch { Write-Info "  (could not read it: $($_.Exception.Message))" }
+}
+
+# Creates the partition with the Storage cmdlets. Returns its number, or 0 if
+# Windows keeps refusing (e.g. "Not enough available capacity").
+function New-Fat32Partition([int]$Number, [long]$SizeMB) {
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        # The boot flag is cosmetic for a music stick, and some removable disks
+        # refuse it, so only the first attempt asks for it.
+        $extra = @{ MbrType = 'FAT32' }
+        if ($attempt -eq 1) { $extra['IsActive'] = $true }
+        try {
+            if ($SizeMB -gt 0) { $p = New-Partition -DiskNumber $Number -Size ($SizeMB * 1MB) @extra }
+            else { $p = New-Partition -DiskNumber $Number -UseMaximumSize @extra }
+            return [int]$p.PartitionNumber
+        }
+        catch {
+            Write-Info "Creating the partition failed (attempt $attempt of 3): $($_.Exception.Message)"
+            Start-Sleep -Seconds 2
+            try { Update-HostStorageCache } catch { }
+            [void](Get-FreshDisk $Number)
+            $existing = Get-Partition -DiskNumber $Number -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($existing) { return [int]$existing.PartitionNumber }   # it was created after all
+        }
+    }
+    Write-DiskState $Number
+    0
+}
+
+function Format-Fat32Volume([int]$Number, [int]$PartitionNumber, [string]$NewLabel) {
+    $attempt = 0
+    while ($true) {
+        $attempt++
+        try {
+            Get-Partition -DiskNumber $Number -PartitionNumber $PartitionNumber |
+                Format-Volume -FileSystem FAT32 -NewFileSystemLabel $NewLabel -Force -Confirm:$false | Out-Null
+            return
+        }
+        catch {
+            if ($attempt -ge 4) { throw "Formatting failed: $($_.Exception.Message) (if it mentions the size, try -MaxPartitionGB 31)" }
+            Start-Sleep -Seconds 2
+        }
+    }
+}
+
+# Fallback for sticks the Storage cmdlets trip over: diskpart talks to the disk
+# more directly. Only runs on the already wiped stick. Returns the partition number.
+function Invoke-DiskpartFormat($Target, [long]$SizeMB, [string]$NewLabel) {
+    $n = $Target.DiskNumber
+    # Lighter identity check than Assert-SameDisk: the disk is blank now, and
+    # its unique ID may have changed with the wipe.
+    $d = Get-FreshDisk $n
+    $same = ("$($d.BusType)" -eq 'USB') -and ([long]$d.Size -eq $Target.Size) -and
+            ("$($d.SerialNumber)".Trim() -eq $Target.SerialNumber) -and (-not $d.IsBoot) -and (-not $d.IsSystem) -and
+            (-not (Get-ProtectedDisks).ContainsKey([int]$n))
+    if (-not $same) { throw "Disk $n no longer matches the drive you confirmed, so diskpart was not run." }
+
+    $size = if ($SizeMB -gt 0) { " size=$SizeMB" } else { '' }
+    $scriptFile = Join-Path $script:Session 'diskpart.txt'
+    $lines = @(
+        "select disk $n"
+        'clean'
+        'convert mbr noerr'
+        "create partition primary$size"
+        "format fs=fat32 quick label=`"$NewLabel`""
+        'assign noerr'
+    )
+    Set-Content -LiteralPath $scriptFile -Value $lines -Encoding Ascii
+    $result = Invoke-Native 'diskpart.exe' @('/s', $scriptFile)
+    foreach ($line in $result.Output) { if ("$line".Trim()) { Write-Info "  $line" } }
+    if ($result.ExitCode -ne 0) { Write-DiskState $n; throw "diskpart failed as well (exit code $($result.ExitCode))." }
+    [void](Get-FreshDisk $n)
+    $p = Get-Partition -DiskNumber $n -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $p) { Write-DiskState $n; throw 'diskpart reported success, but no partition is visible.' }
+    [int]$p.PartitionNumber
+}
+
 # Wipes the disk and creates one FAT32 partition on an MBR partition table.
 # Returns the new drive letter.
 function Format-Stick($Target, [long]$PartitionBytes, [string]$NewLabel) {
@@ -1137,35 +1232,37 @@ function Format-Stick($Target, [long]$PartitionBytes, [string]$NewLabel) {
 
     if ("$($disk.PartitionStyle)" -ne 'RAW') {
         try { Clear-Disk -Number $n -RemoveData -RemoveOEM -Confirm:$false }
-        catch { if (@(Get-Partition -DiskNumber $n -ErrorAction SilentlyContinue).Count -gt 0) { throw } }
+        catch {
+            [void](Get-FreshDisk $n)
+            if (@(Get-Partition -DiskNumber $n -ErrorAction SilentlyContinue).Count -gt 0) { Write-DiskState $n; throw }
+        }
     }
-    $disk = Get-Disk -Number $n
+    $disk = Get-FreshDisk $n
     if ([long]$disk.Size -ne $Target.Size) { throw 'The disk changed unexpectedly while being wiped.' }
     switch ("$($disk.PartitionStyle)") {
         'RAW' { Initialize-Disk -Number $n -PartitionStyle MBR }
         'GPT' { Set-Disk -Number $n -PartitionStyle MBR }
     }
-    $disk = Get-Disk -Number $n
-    if ("$($disk.PartitionStyle)" -ne 'MBR') { throw "Could not switch the disk to MBR (it is $($disk.PartitionStyle))." }
+    $disk = Get-FreshDisk $n
+    if ("$($disk.PartitionStyle)" -ne 'MBR') { Write-DiskState $n; throw "Could not switch the disk to MBR (it is $($disk.PartitionStyle))." }
+    if (@(Get-Partition -DiskNumber $n -ErrorAction SilentlyContinue).Count -gt 0) {
+        Write-DiskState $n
+        throw 'The disk still has partitions after wiping it.'
+    }
 
-    $free = [long]$disk.LargestFreeExtent
-    $size = [long][Math]::Floor([Math]::Min([double]$free, [double]$PartitionBytes) / 1MB) * 1MB
-    if ($size -ge $free - 1MB) { $part = New-Partition -DiskNumber $n -UseMaximumSize -MbrType FAT32 -IsActive }
-    else { $part = New-Partition -DiskNumber $n -Size $size -MbrType FAT32 -IsActive }
-    $pn = $part.PartitionNumber
+    # Ask for a specific size only when the FAT32 cap is smaller than the stick.
+    # Otherwise let Windows take all free space instead of trusting its
+    # free-space figure, which can be stale right after the wipe.
+    $sizeMB = [long]0
+    if ($PartitionBytes -lt $Target.Size - 64MB) { $sizeMB = [long][Math]::Floor($PartitionBytes / 1MB) }
 
-    $attempt = 0
-    while ($true) {
-        $attempt++
-        try {
-            Get-Partition -DiskNumber $n -PartitionNumber $pn |
-                Format-Volume -FileSystem FAT32 -NewFileSystemLabel $NewLabel -Force -Confirm:$false | Out-Null
-            break
-        }
-        catch {
-            if ($attempt -ge 4) { throw "Formatting failed: $($_.Exception.Message) (if it mentions the size, try -MaxPartitionGB 31)" }
-            Start-Sleep -Seconds 2
-        }
+    $pn = New-Fat32Partition $n $sizeMB
+    if ($pn -gt 0) {
+        Format-Fat32Volume $n $pn $NewLabel
+    }
+    else {
+        Write-Warn 'Windows would not create the partition. Trying diskpart instead...'
+        $pn = Invoke-DiskpartFormat $Target $sizeMB $NewLabel
     }
 
     $letter = ''
