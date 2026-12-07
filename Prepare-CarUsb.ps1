@@ -840,7 +840,9 @@ function Get-SortKey([string]$Path) {
 }
 
 function Get-HeadUnitOrder($Items) {
-    $objs = [object[]]@($Items)
+    # Enumerate explicitly: in Windows PowerShell 5.1, @($Items) on a List[object]
+    # throws "Argument types do not match" (a bug in its array binder).
+    $objs = [object[]]@(foreach ($x in $Items) { $x })
     if ($objs.Count -lt 2) { return $objs }
     $keys = [string[]]@($objs | ForEach-Object { Get-SortKey $_.DestRel })
     # Sort an index array: PowerShell would hand Array.Sort a converted copy of $objs.
